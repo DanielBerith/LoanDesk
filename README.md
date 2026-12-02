@@ -6,8 +6,9 @@ are allocated to interest first and then capital, oldest instalment first, and c
 or overpayments. The API also quotes early settlement, lists loans in arrears and produces a
 statement per loan.
 
-Backend only: a .NET 10 minimal API with EF Core and SQLite, split into Domain, Application,
-Infrastructure and Api projects, with xUnit unit and integration tests.
+Backend only: a TypeScript HTTP API on Node.js with Fastify, Drizzle ORM and SQLite
+(better-sqlite3), split into domain, application, infrastructure and api layers, with Vitest
+unit and integration tests.
 
 ## What is built
 
@@ -16,7 +17,7 @@ Infrastructure and Api projects, with xUnit unit and integration tests.
     address (stored in lower case). Numbers and email addresses are unique.
   - A borrower cannot be deactivated while they have a draft or active loan, and an inactive
     borrower cannot take out a new loan.
-- **Loans**: `Draft → Active → Settled`, and `Draft → Cancelled`. Any other change is rejected with
+- **Loans**: `Draft → Active → Settled`, and `Draft → Cancelled`. Any other change is refused with
   `409 Conflict`.
   - Principal up to 10,000,000 in cents, and at least 1.00 per month of the term.
   - Annual interest rate from 0 to 100% with up to 4 decimals.
@@ -67,33 +68,37 @@ Infrastructure and Api projects, with xUnit unit and integration tests.
 - **Statement per loan**: the payout, the interest charged on each instalment's due date and every
   payment with its split, with a running balance owed. An optional date range gives the opening
   and closing balances.
-- **Daily servicing**: a background job, also available as `POST /api/servicing/run`, reviews every
-  active loan once a day.
+- **Daily servicing**: a background job checks every hour (configurable) whether today's review
+  has run, and reviews every active loan once a day. The review is also available as
+  `POST /api/servicing/run`.
   - It raises `InstalmentDue` once for each instalment that has fallen due.
   - It raises `LoanInArrears` when a loan falls behind, and flags the loan until it catches up.
-  - Each run is stored with its totals.
-- **Audit trail**: every insert, update and delete of every entity is written to an audit table
-  in the same transaction. Each entry records the changed values, the actor (from the `X-Actor`
-  header) and the time. Status changes are summarised as "Status changed from X to Y".
+  - Each run is stored with its totals. Runs of the job are recorded with the trigger `Scheduled`
+    and the actor `system`.
+- **Audit trail**: every insert, update and delete of every record is written to an audit table
+  in the same transaction, with the changed values, the actor (from the `X-Actor` header) and
+  the time. Status changes are summarised as "Status changed from X to Y".
 - **Domain events**: `InstalmentDue`, `LoanInArrears` and `LoanSettled` are raised by the loan.
-  They are dispatched after the transaction commits to any registered
-  `IDomainEventHandler<TEvent>`. No handlers are registered yet; they are the hook for the
-  features below.
-- **Lists**: every list endpoint supports filters plus `page` and `pageSize` (max 100). Each
+  They are published after the transaction commits to any handler registered on the event
+  dispatcher. No handlers are registered yet; they are the hook for the features below.
+- **Lists**: every list endpoint supports filters plus `page` and `pageSize` (max 100) and
   returns `items`, `page`, `pageSize`, `totalCount`, `totalPages`, `hasPreviousPage` and
   `hasNextPage`.
-- **Optimistic concurrency**: every aggregate has a version number. Saving a stale copy, such as
-  two payments recorded against the same loan at once, returns `409 Conflict`.
-- **Seed data** covering each case above:
-  - five borrowers, one of them inactive;
-  - a loan that is up to date;
-  - a part-paid loan in arrears;
-  - a loan more than 90 days behind;
-  - an overpayment that shortened the term, and one that lowered the instalment;
-  - an early settlement;
-  - an interest-free loan repaid at maturity;
-  - a draft and a cancelled loan;
-  - a servicing run.
+- **Concurrency**: every write runs in one SQLite transaction that takes the write lock before
+  it reads, and every record has a version number that is checked on update. Two payments
+  against the same loan are handled one after the other, so the second sees the first.
+- **Seed data** covering each case above. It is built relative to today's date:
+  - five borrowers, B001 to B005, with B005 inactive;
+  - loan 1: up to date;
+  - loan 2: part-paid and in arrears;
+  - loan 3: more than 90 days behind;
+  - loan 4: an overpayment that shortened the term;
+  - loan 5: an overpayment that lowered the instalment;
+  - loan 6: settled early;
+  - loan 7: interest-free and repaid at maturity;
+  - loan 8: a draft that starts in two weeks;
+  - loan 9: cancelled;
+  - a servicing run that flags the loans in arrears.
 
 ## Not built yet
 
@@ -112,80 +117,85 @@ entries, payments and decisions.
 
 ## Requirements
 
-- .NET 10 SDK (10.0.100 or later)
+- Node.js 22 or later, with npm
 
 ## Build, run and test
 
 From the repository root:
 
 ```bash
-dotnet build
-dotnet test
-dotnet run --project src/LoanDesk.Api --launch-profile http
+npm install
+npm run build
+npm test
+npm start
 ```
+
+`npm test` runs the unit and integration tests; `npm run test:unit` and
+`npm run test:integration` run one group, and `npm run typecheck` checks the types of the
+source and the tests. `npm run dev` starts the API from the TypeScript sources without a build.
 
 The API listens on `http://localhost:5082`. On start-up it:
 
-- applies the EF Core migrations to a SQLite file named `loandesk.db`, created in
-  `src/LoanDesk.Api` when started with `dotnet run`;
-- loads the seed data if the database is empty, with dates relative to today.
+1. Applies the migrations in `drizzle/` to a SQLite file named `loandesk.db` in the current
+   folder.
+2. Loads the seed data if the database is empty.
+3. Starts the servicing job.
 
-Delete the file to start over. The OpenAPI document is at `http://localhost:5082/openapi/v1.json`.
+Delete the file to start over.
 
-Settings in `src/LoanDesk.Api/appsettings.json`:
+Settings are read from environment variables:
 
-| Setting | Default | Meaning |
+| Variable | Default | Meaning |
 | --- | --- | --- |
-| `ConnectionStrings:LoanDesk` | `Data Source=loandesk.db` | SQLite database file |
-| `Database:ApplyMigrations` | `true` | Apply migrations on start-up |
-| `Database:SeedSampleData` | `true` | Load sample data into an empty database |
-| `ServicingJob:Enabled` | `true` | Run the daily servicing review in the background |
-| `ServicingJob:CheckInterval` | `01:00:00` | How often the job checks whether today's review has run |
+| `PORT` | `5082` | Port to listen on |
+| `HOST` | `127.0.0.1` | Address to listen on |
+| `DATABASE_PATH` | `loandesk.db` | SQLite database file |
+| `SEED_SAMPLE_DATA` | `true` | Load sample data into an empty database |
+| `SERVICING_JOB_ENABLED` | `true` | Run the daily servicing review in the background |
+| `SERVICING_JOB_INTERVAL_MINUTES` | `60` | How often the job checks whether today's review has run (1 to 1440) |
+| `LOG_LEVEL` | `info` | Log level (`fatal`, `error`, `warn`, `info`, `debug`) |
 
-To add a migration after changing the model:
+To add a migration after changing `src/infrastructure/persistence/schema.ts`:
 
 ```bash
-dotnet tool restore
-dotnet ef migrations add <Name> -p src/LoanDesk.Infrastructure -s src/LoanDesk.Api -o Persistence/Migrations
+npm run db:generate
 ```
 
 ## Example requests
 
-The ids refer to the seed data in a new database.
+The ids below are those of the seed data (see the list above).
 
 ```bash
-# Repayment schedule for some terms, without saving anything
-curl "http://localhost:5082/api/loans/schedule-preview?principal=10000&annualInterestRate=12&termMonths=24&startDate=2027-01-01"
+# A schedule for any terms, without saving anything
+curl "http://localhost:5082/api/loans/schedule-preview?principal=10000&annualInterestRate=7.5&termMonths=24&startDate=2027-01-15"
 
-# Active loans, and one loan with its balance
-curl "http://localhost:5082/api/loans?status=Active"
-curl "http://localhost:5082/api/loans/1"
-
-# Activate the seeded draft and look at its schedule
+# Activate the draft loan, then look at its schedule
 curl -X POST http://localhost:5082/api/loans/8/activate -H "X-Actor: officer1"
 curl "http://localhost:5082/api/loans/8/schedule"
 
-# A part-payment on a loan in arrears
+# The part-paid loan in arrears: its balance, a payment and its payments
+curl "http://localhost:5082/api/loans/2"
 curl -X POST http://localhost:5082/api/loans/2/payments -H "X-Actor: cashier1" \
-     -H "Content-Type: application/json" -d '{"amount":500,"reference":"BANK-001"}'
+     -H "Content-Type: application/json" -d '{"amount":500,"reference":"BANK-1001"}'
+curl "http://localhost:5082/api/loans/2/payments"
 
-# An overpayment that lowers the instalment
-curl -X POST http://localhost:5082/api/loans/1/payments -H "X-Actor: cashier1" \
-     -H "Content-Type: application/json" \
-     -d '{"amount":3000,"reference":"BANK-002","overpaymentOption":"ReduceInstalment"}'
-
-# Settlement quote for today, then pay the quoted settlementAmount to settle the loan
-curl "http://localhost:5082/api/loans/3/settlement-quote"
-
-# Loans more than 90 days behind
-curl "http://localhost:5082/api/arrears?bucket=Over90Days"
+# Pay a loan off early: quote, then pay the settlement amount from the quote
+curl "http://localhost:5082/api/loans/1/settlement-quote"
+curl "http://localhost:5082/api/loans/1/settlement-quote?asOf=2027-01-31"
 
 # Statement of the loan that was settled early
 curl "http://localhost:5082/api/loans/6/statement"
 
-# Run the daily review by hand, then read the audit history of a loan
+# Loans in arrears, and those more than 90 days behind
+curl "http://localhost:5082/api/arrears"
+curl "http://localhost:5082/api/arrears?bucket=Over90Days"
+
+# Run today's servicing review by hand, and list the runs
 curl -X POST http://localhost:5082/api/servicing/run -H "X-Actor: officer1"
-curl "http://localhost:5082/api/audit?entityType=Loan&entityId=6"
+curl "http://localhost:5082/api/servicing/runs"
+
+# Audit history of one loan
+curl "http://localhost:5082/api/audit?entityType=Loan&entityId=2"
 ```
 
 ## Endpoints
@@ -199,47 +209,52 @@ curl "http://localhost:5082/api/audit?entityType=Loan&entityId=6"
 | POST | `/api/borrowers/{id}/deactivate`, `/activate` | Change the active flag |
 | GET | `/api/loans` | List (`borrowerId`, `status`, `inArrears`, `startedFrom`, `startedTo`, `minPrincipal`, `maxPrincipal`, paging) |
 | GET | `/api/loans/{id}` | Loan with its balance and allowed next statuses |
-| GET | `/api/loans/schedule-preview` | Schedule for `principal`, `annualInterestRate`, `termMonths`, `startDate` |
+| GET | `/api/loans/schedule-preview` | Schedule for any terms (`principal`, `annualInterestRate`, `termMonths`, `startDate`) |
 | POST | `/api/loans` | Create a draft |
-| PUT | `/api/loans/{id}` | Change the terms of a draft |
-| POST | `/api/loans/{id}/activate` | Activate and store the schedule |
+| PUT | `/api/loans/{id}` | Change a draft's terms |
+| POST | `/api/loans/{id}/activate` | Pay out and store the schedule |
 | POST | `/api/loans/{id}/cancel` | Cancel a draft (`reason` required) |
-| GET | `/api/loans/{id}/schedule` | Instalments with what has been paid and their state |
-| GET | `/api/loans/{loanId}/payments` | List (`from`, `to`, paging) |
-| GET | `/api/loans/{loanId}/payments/{paymentId}` | One payment with its allocation |
+| GET | `/api/loans/{id}/schedule` | Repayment schedule with what has been paid |
+| GET | `/api/loans/{loanId}/payments` | Payments (`from`, `to`, paging) |
+| GET | `/api/loans/{loanId}/payments/{paymentId}` | One payment with its allocations |
 | POST | `/api/loans/{loanId}/payments` | Record a payment (`amount`, optional `paymentDate`, `reference`, `overpaymentOption`) |
-| GET | `/api/loans/{loanId}/settlement-quote` | Early settlement quote (`asOf`) |
-| GET | `/api/loans/{loanId}/statement` | Statement (`from`, `to`) |
-| GET | `/api/arrears` | Arrears list (`asOf`, `bucket`, `minDaysInArrears`, `borrowerId`, paging) |
-| POST | `/api/servicing/run` | Run the daily review now |
-| GET | `/api/servicing/runs` | List runs (`from`, `to`, `trigger`, paging) |
-| GET | `/api/servicing/runs/{id}` | One run |
+| GET | `/api/loans/{loanId}/settlement-quote` | Early settlement amount (`asOf`, default today) |
+| GET | `/api/loans/{loanId}/statement` | Statement with running balance (`from`, `to`) |
+| GET | `/api/arrears` | Loans in arrears (`asOf`, `minDaysInArrears`, `bucket`, `borrowerId`, paging) |
+| POST | `/api/servicing/run` | Run today's servicing review |
+| GET | `/api/servicing/runs` | Servicing runs (`from`, `to`, `trigger`, paging) |
+| GET | `/api/servicing/runs/{id}` | Get one run |
 | GET | `/api/audit` | Audit entries (`entityType`, `entityId`, `action`, `actor`, `from`, `to`, paging) |
 
-Errors use problem details:
-
-- `400` for invalid input, with field errors.
-- `404` for unknown records.
-- `409` for invalid status changes, duplicates and stale updates.
-- `422` for broken business rules, with a `code` such as `payment_exceeds_settlement`.
+Errors use problem details (`application/problem+json`): `400` for invalid input (with field
+errors), `404` for unknown records and routes, `409` for invalid status changes, duplicates and
+stale updates, and `422` for broken business rules (with a `code`).
 
 ## Project layout
 
 ```
 src/
-  LoanDesk.Domain          Loans, schedule, allocation, settlement, arrears and statement calculations
-  LoanDesk.Application     Use cases, validation, paging, DTOs
-  LoanDesk.Infrastructure  EF Core context, audit trail, event dispatch, servicing job, migrations, seed data
-  LoanDesk.Api             Minimal API endpoints and error mapping
-tests/
-  LoanDesk.UnitTests         Domain and validation rules, no database
-  LoanDesk.IntegrationTests  The HTTP API against a real SQLite database
+  domain/          Borrowers, loans, schedules, payment allocation, settlement, arrears, statements, servicing runs
+  application/     Use cases, request validation, paging, DTOs, repository ports
+  infrastructure/  Drizzle schema and repositories, change tracking with audit, events, servicing job, seed data
+  api/             Fastify routes, error mapping, settings, server start-up
+drizzle/           Generated SQL migrations
+test/
+  unit/            Domain and validation rules, no database
+  integration/     The HTTP API and the servicing job against an in-memory SQLite database
 ```
 
-Calculation and rule logic lives in plain classes without database access: `Amortisation`,
-`PaymentAllocator`, `SettlementCalculator`, `ArrearsCalculator`, `LoanStatementBuilder`, `LoanTerms`
-and the status transition table. Endpoints only bind the request and call an application service.
-Times come from `TimeProvider`, so tests use a fake clock.
+The calculation and rule logic lives in plain classes without database access:
+
+- `Amortisation`
+- `PaymentAllocator`
+- `SettlementCalculator`
+- `ArrearsCalculator`
+- `LoanStatementBuilder`
+- the status transition table
+
+Routes only read the request and call an application service. Times come from a `Clock`, so
+tests use a manual clock.
 
 ## License
 
